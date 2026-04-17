@@ -12,7 +12,29 @@ A small, opinionated OAuth 2.1 provider for self-hosted [Model Context Protocol]
 - **Log-injection safe**: usernames are sanitized before reaching stderr, so fail2ban-style log parsers can't be tricked by attacker-controlled newlines.
 - Periodic cleanup of expired codes, pending auth, and access tokens (on start and every 6h).
 
-This is the library behind [`time-mcp`](https://github.com/philippgerard/time-mcp), [`logbook-mcp`](https://github.com/philippgerard/logbook-mcp), [`caldav-mcp`](https://github.com/philippgerard/caldav-mcp), and [`agent-bridge`](https://github.com/philippgerard/agent-bridge).
+This is the library behind [`time-mcp`](https://github.com/philippgerard/time-mcp), [`logbook-mcp`](https://github.com/philippgerard/logbook-mcp), [`caldav-mcp`](https://github.com/philippgerard/caldav-mcp), and [`agent-bridge`](https://github.com/philippgerard/agent-bridge) — each of those has a full systemd + Caddy deployment walkthrough in its README.
+
+## Install
+
+Consumed as a local `file:` dependency. Clone once per host, then reference it from each server's `package.json`:
+
+```bash
+git clone https://github.com/philippgerard/mcp-oauth.git /opt/shared/mcp-oauth
+cd /opt/shared/mcp-oauth
+npm install
+npm run build   # bundles src/index.ts -> dist/index.js
+```
+
+```jsonc
+// in the consuming server's package.json
+{
+  "dependencies": {
+    "mcp-oauth": "file:/opt/shared/mcp-oauth"
+  }
+}
+```
+
+Rebuild `mcp-oauth` whenever you update it, and re-run `npm install` in each consumer so npm picks up the new build output.
 
 ## Usage
 
@@ -51,6 +73,16 @@ app.listen(8096, '127.0.0.1');
 
 `app.set('trust proxy', 1)` is **not optional** if you are behind a reverse proxy: without it, every request looks like it came from `127.0.0.1` (the proxy), and the per-IP limiter either locks everyone out at once or never trips.
 
+The server should bind to `127.0.0.1` and let a TLS-terminating reverse proxy (Caddy, nginx, …) publish it. A minimal Caddy block that works with this library:
+
+```caddyfile
+mcp.example.com {
+    reverse_proxy 127.0.0.1:8096
+}
+```
+
+`publicUrl` in the config must match the hostname Caddy serves — it is used verbatim as the OAuth issuer URL, and MCP clients will reject a mismatch.
+
 ## Config
 
 ```ts
@@ -75,15 +107,6 @@ Single SQLite file with tables for:
 - `refresh_tokens` — rotated on every refresh
 
 All expiry is enforced on read; a background job additionally sweeps expired rows every 6 hours.
-
-## Build
-
-```bash
-npm install
-npm run build   # bundles src/index.ts -> dist/index.js via esbuild
-```
-
-Consumed as a `file:` dependency in the sibling MCP server repos (e.g. `"mcp-oauth": "file:/opt/shared/mcp-oauth"`).
 
 ## Scope
 
