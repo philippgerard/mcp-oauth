@@ -10,6 +10,7 @@ export class SqliteStore {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.initTables();
+    this.migrate();
   }
 
   private initTables() {
@@ -35,7 +36,8 @@ export class SqliteStore {
       CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
         token TEXT PRIMARY KEY,
         client_id TEXT NOT NULL,
-        scopes TEXT NOT NULL DEFAULT '[]'
+        scopes TEXT NOT NULL DEFAULT '[]',
+        expires_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS oauth_pending_auth (
         pending_id TEXT PRIMARY KEY,
@@ -46,6 +48,19 @@ export class SqliteStore {
         expires_at INTEGER NOT NULL
       );
     `);
+  }
+
+  private migrate() {
+    // Backfill expires_at on oauth_refresh_tokens for DBs created before
+    // refresh-token expiry was added. SQLite ALTER TABLE ADD COLUMN cannot
+    // add a NOT NULL column with a non-constant default, so we add it
+    // nullable and immediately backfill.
+    const cols = this.db.prepare("PRAGMA table_info(oauth_refresh_tokens)").all() as Array<{ name: string }>;
+    if (!cols.some(c => c.name === 'expires_at')) {
+      this.db.exec('ALTER TABLE oauth_refresh_tokens ADD COLUMN expires_at INTEGER');
+      const defaultExpiry = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
+      this.db.prepare('UPDATE oauth_refresh_tokens SET expires_at = ? WHERE expires_at IS NULL').run(defaultExpiry);
+    }
   }
 
   // --- Clients ---
@@ -71,8 +86,10 @@ export class SqliteStore {
     return row;
   }
 
-  deleteCode(code: string): void {
-    this.db.prepare('DELETE FROM oauth_codes WHERE code = ?').run(code);
+  // Atomic delete-and-return for code exchange. Closes the race where two
+  // concurrent token requests both succeed against the same code.
+  consumeCode(code: string): StoredCode | undefined {
+    return this.db.prepare('DELETE FROM oauth_codes WHERE code = ? RETURNING *').get(code) as StoredCode | undefined;
   }
 
   // --- Access Tokens ---
@@ -91,8 +108,8 @@ export class SqliteStore {
 
   // --- Refresh Tokens ---
 
-  saveRefreshToken(token: string, clientId: string, scopes: string[]): void {
-    this.db.prepare('INSERT INTO oauth_refresh_tokens (token, client_id, scopes) VALUES (?, ?, ?)').run(token, clientId, JSON.stringify(scopes));
+  saveRefreshToken(token: string, clientId: string, scopes: string[], expiresAt: number): void {
+    this.db.prepare('INSERT INTO oauth_refresh_tokens (token, client_id, scopes, expires_at) VALUES (?, ?, ?, ?)').run(token, clientId, JSON.stringify(scopes), expiresAt);
   }
 
   getRefreshToken(token: string): StoredRefreshToken | undefined {
@@ -124,6 +141,7 @@ export class SqliteStore {
     const nowSeconds = Math.floor(now / 1000);
     this.db.prepare('DELETE FROM oauth_codes WHERE expires_at < ?').run(nowSeconds);
     this.db.prepare('DELETE FROM oauth_access_tokens WHERE expires_at < ?').run(now);
+    this.db.prepare('DELETE FROM oauth_refresh_tokens WHERE expires_at < ?').run(nowSeconds);
     this.db.prepare('DELETE FROM oauth_pending_auth WHERE expires_at < ?').run(nowSeconds);
     // Clean old clients with no active tokens (older than 90 days)
     const ninetyDaysAgo = nowSeconds - 90 * 24 * 60 * 60;

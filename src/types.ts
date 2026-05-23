@@ -30,6 +30,7 @@ export interface StoredRefreshToken {
   token: string;
   client_id: string;
   scopes: string;
+  expires_at: number;
 }
 
 export interface PendingAuth {

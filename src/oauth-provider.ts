@@ -36,12 +36,14 @@ export class SqliteOAuthProvider implements OAuthServerProvider {
   private store: SqliteStore;
   private config: OAuthConfig;
   private tokenExpiryMs: number;
+  private refreshTokenExpirySeconds: number;
 
   constructor(store: SqliteStore, config: OAuthConfig) {
     this.store = store;
     this.config = config;
     this._clientsStore = new SqliteClientsStore(store);
     this.tokenExpiryMs = (config.tokenExpirySeconds ?? 86400) * 1000;
+    this.refreshTokenExpirySeconds = config.refreshTokenExpirySeconds ?? 30 * 24 * 60 * 60;
   }
 
   get clientsStore(): OAuthRegisteredClientsStore {
@@ -74,6 +76,8 @@ export class SqliteOAuthProvider implements OAuthServerProvider {
     res.status(200).send(renderLoginPage({
       serviceName: this.config.serviceName,
       pendingId,
+      clientName: client.client_name,
+      redirectUri: params.redirectUri,
     }));
   }
 
@@ -107,6 +111,9 @@ export class SqliteOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    // Re-fetch client so the retry page can show what's being authorized.
+    const client = this.store.getClient(pending.client_id);
+
     // Timing-safe credential check
     const creds = this.config.credentials!;
     const usernameValid = safeEquals(username, creds.username);
@@ -117,6 +124,8 @@ export class SqliteOAuthProvider implements OAuthServerProvider {
       res.status(200).send(renderLoginPage({
         serviceName: this.config.serviceName,
         pendingId,
+        clientName: client?.client_name,
+        redirectUri: pending.redirect_uri,
         error: 'Invalid username or password.',
       }));
       return;
@@ -143,24 +152,23 @@ export class SqliteOAuthProvider implements OAuthServerProvider {
   }
 
   async exchangeAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string): Promise<OAuthTokens> {
-    const stored = this.store.getCode(authorizationCode);
+    // Atomic: only one concurrent request can consume a given code.
+    const stored = this.store.consumeCode(authorizationCode);
     if (!stored || stored.client_id !== client.client_id) {
       throw new Error('Invalid authorization code');
     }
     const now = Math.floor(Date.now() / 1000);
     if (stored.expires_at < now) {
-      this.store.deleteCode(authorizationCode);
       throw new Error('Authorization code expired');
     }
-
-    this.store.deleteCode(authorizationCode);
 
     const accessToken = randomBytes(32).toString('hex');
     const refreshToken = randomBytes(32).toString('hex');
     const expiresIn = this.config.tokenExpirySeconds ?? 86400;
+    const refreshExpiresAt = now + this.refreshTokenExpirySeconds;
 
     this.store.saveAccessToken(accessToken, client.client_id, [], Date.now() + expiresIn * 1000);
-    this.store.saveRefreshToken(refreshToken, client.client_id, []);
+    this.store.saveRefreshToken(refreshToken, client.client_id, [], refreshExpiresAt);
 
     console.error(`[oauth] Issued tokens for client ${client.client_id}`);
 
@@ -177,14 +185,20 @@ export class SqliteOAuthProvider implements OAuthServerProvider {
     if (!stored || stored.client_id !== client.client_id) {
       throw new Error('Invalid refresh token');
     }
+    const now = Math.floor(Date.now() / 1000);
+    if (stored.expires_at < now) {
+      this.store.deleteRefreshToken(refreshToken);
+      throw new Error('Refresh token expired');
+    }
 
     const newAccessToken = randomBytes(32).toString('hex');
     const newRefreshToken = randomBytes(32).toString('hex');
     const expiresIn = this.config.tokenExpirySeconds ?? 86400;
     const scopes = JSON.parse(stored.scopes);
+    const refreshExpiresAt = now + this.refreshTokenExpirySeconds;
 
     this.store.saveAccessToken(newAccessToken, client.client_id, scopes, Date.now() + expiresIn * 1000);
-    this.store.saveRefreshToken(newRefreshToken, client.client_id, scopes);
+    this.store.saveRefreshToken(newRefreshToken, client.client_id, scopes, refreshExpiresAt);
     this.store.deleteRefreshToken(refreshToken);
 
     return {
