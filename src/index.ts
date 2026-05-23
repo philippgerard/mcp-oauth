@@ -81,8 +81,20 @@ export function createMcpOAuth(config: OAuthConfig): {
     });
   }
 
-  // Auth middleware for MCP endpoints
-  const authMiddleware = requireBearerAuth({ verifier: provider });
+  // Auth middleware for MCP endpoints. Bypass for direct loopback callers
+  // (e.g. local agents on the same box) so they don't need to run the OAuth
+  // flow. We require both a loopback TCP peer AND the absence of any
+  // X-Forwarded-For header — Caddy always sets XFF when proxying, so its
+  // presence proves the request was tunneled from outside this box.
+  const sdkAuth = requireBearerAuth({ verifier: provider });
+  const authMiddleware: express.RequestHandler = (req, res, next) => {
+    const peer = req.socket.remoteAddress;
+    const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+    if (isLoopback && !req.headers['x-forwarded-for']) {
+      return next();
+    }
+    return sdkAuth(req, res, next);
+  };
 
   return { router: wrapperRouter, authMiddleware };
 }
