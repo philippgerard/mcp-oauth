@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
@@ -81,17 +82,49 @@ export function createMcpOAuth(config: OAuthConfig): {
     });
   }
 
-  // Auth middleware for MCP endpoints. Bypass for direct loopback callers
-  // (e.g. local agents on the same box) so they don't need to run the OAuth
-  // flow. We require both a loopback TCP peer AND the absence of any
-  // X-Forwarded-For header — Caddy always sets XFF when proxying, so its
-  // presence proves the request was tunneled from outside this box.
+  // Auth middleware for MCP endpoints. Two bypasses skip the OAuth flow, and
+  // BOTH require the absence of any X-Forwarded-For header: a reverse proxy
+  // (Caddy/Traefik) always sets XFF when it forwards public traffic, so its
+  // absence proves the request reached us directly on the private network and
+  // was not tunneled in from the public internet. Public traffic therefore
+  // always carries XFF and always runs the full OAuth flow.
+  //
+  //   1. Direct loopback caller (a local agent on the same box) — no auth.
+  //   2. Direct caller on the private overlay (e.g. the lethe agent in a
+  //      sibling container) carrying the shared MCP_STATIC_TOKEN. This is
+  //      defence-in-depth: a leaked token is useless without a foothold on the
+  //      private network, and network access is useless without the token.
+  //      Unset MCP_STATIC_TOKEN disables this path entirely.
   const sdkAuth = requireBearerAuth({ verifier: provider });
+  const staticToken = (process.env.MCP_STATIC_TOKEN ?? '').trim();
+
+  const normalizePeer = (addr: string | undefined): string =>
+    (addr ?? '').replace(/^::ffff:/, '');
+  const isLoopbackPeer = (peer: string): boolean =>
+    peer === '127.0.0.1' || peer === '::1';
+  // RFC1918 (incl. the Docker overlay's 10.x) + IPv6 unique-local.
+  const isPrivatePeer = (peer: string): boolean =>
+    /^10\./.test(peer) ||
+    /^192\.168\./.test(peer) ||
+    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(peer) ||
+    /^f[cd][0-9a-f]{2}:/i.test(peer);
+  const carriesStaticToken = (req: express.Request): boolean => {
+    if (!staticToken) return false;
+    const header = req.headers['authorization'];
+    if (typeof header !== 'string') return false;
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    if (!match) return false;
+    const provided = Buffer.from(match[1]);
+    const expected = Buffer.from(staticToken);
+    // Length check first — timingSafeEqual throws on length mismatch.
+    return provided.length === expected.length && timingSafeEqual(provided, expected);
+  };
+
   const authMiddleware: express.RequestHandler = (req, res, next) => {
-    const peer = req.socket.remoteAddress;
-    const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
-    if (isLoopback && !req.headers['x-forwarded-for']) {
-      return next();
+    if (!req.headers['x-forwarded-for']) {
+      const peer = normalizePeer(req.socket.remoteAddress);
+      if (isLoopbackPeer(peer)) return next();
+      if (isPrivatePeer(peer) && carriesStaticToken(req)) return next();
     }
     return sdkAuth(req, res, next);
   };
