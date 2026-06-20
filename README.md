@@ -12,7 +12,7 @@ A small, opinionated OAuth 2.1 provider for self-hosted [Model Context Protocol]
 - **Log-injection safe**: usernames are sanitized before reaching stderr, so fail2ban-style log parsers can't be tricked by attacker-controlled newlines.
 - Periodic cleanup of expired codes, pending auth, and access tokens (on start and every 6h).
 
-This is the library behind [`time-mcp`](https://github.com/philippgerard/time-mcp), [`logbook-mcp`](https://github.com/philippgerard/logbook-mcp), [`caldav-mcp`](https://github.com/philippgerard/caldav-mcp), and [`agent-bridge`](https://github.com/philippgerard/agent-bridge) — each of those has a full systemd + Caddy deployment walkthrough in its README.
+This is the library behind Philipp's single-user MCP family — [`time-mcp`](https://github.com/philippgerard/time-mcp), [`health-mcp`](https://github.com/philippgerard/health-mcp), [`foodlog-mcp`](https://github.com/philippgerard/foodlog-mcp), [`logbook-mcp`](https://github.com/philippgerard/logbook-mcp), [`caldav-mcp`](https://github.com/philippgerard/caldav-mcp), [`zettelkasten-mcp`](https://github.com/philippgerard/zettelkasten-mcp), and others — each of which documents both a **Docker + Dokploy** and a **systemd + Caddy** deployment in its README. It is vendored into each server as the `vendor/mcp-oauth` git submodule.
 
 ## Install
 
@@ -73,7 +73,7 @@ app.listen(8096, '127.0.0.1');
 
 `app.set('trust proxy', 1)` is **not optional** if you are behind a reverse proxy: without it, every request looks like it came from `127.0.0.1` (the proxy), and the per-IP limiter either locks everyone out at once or never trips.
 
-The server should bind to `127.0.0.1` and let a TLS-terminating reverse proxy (Caddy, nginx, …) publish it. A minimal Caddy block that works with this library:
+On a bare-metal host the server should bind to `127.0.0.1` and let a TLS-terminating reverse proxy (Caddy, nginx, …) publish it. **In a container, bind `0.0.0.0`** (via the consuming server's `MCP_BIND_HOST`) so a reverse proxy in a sibling container — e.g. Traefik on Dokploy — can reach it; the loopback bypass below then no longer applies, which is what the static-token mode is for. A minimal Caddy block that works with this library:
 
 ```caddyfile
 mcp.example.com {
@@ -82,6 +82,30 @@ mcp.example.com {
 ```
 
 `publicUrl` in the config must match the hostname Caddy serves — it is used verbatim as the OAuth issuer URL, and MCP clients will reject a mismatch.
+
+## Access modes (how `authMiddleware` decides)
+
+The middleware in front of `/mcp` resolves access in three modes, in priority order. The first
+two skip the OAuth flow, and **both require the absence of `X-Forwarded-For`** — any reverse
+proxy (Caddy/Traefik) always stamps that header on public traffic, so its absence proves the
+request reached the server directly on a private interface rather than being tunnelled in from
+the internet.
+
+1. **Loopback** — the TCP peer is `127.0.0.1`/`::1` and there is no `X-Forwarded-For`. Auth is
+   skipped. For same-host agents on a bare-metal deployment.
+2. **Private overlay + static token** — the peer is an RFC1918 / Docker-overlay address (no
+   `X-Forwarded-For`) and the request carries `Authorization: Bearer $MCP_STATIC_TOKEN`. Auth is
+   skipped. This lets a sibling container — e.g. an agent on the same Docker/Dokploy overlay
+   network — reach the server without the interactive OAuth flow. Set `MCP_STATIC_TOKEN` in the
+   environment to enable it; leave it unset to disable the path entirely. Defence-in-depth: a
+   leaked token is useless without a foothold on the private network, and overlay access is
+   useless without the token. Public traffic always carries `X-Forwarded-For`, so it can never
+   take this path.
+3. **OAuth 2.1** — everything else, including all public traffic, runs the full flow above (this
+   is what the Claude.ai / ChatGPT connectors use).
+
+`MCP_STATIC_TOKEN` is read from the environment by the library itself — no `OAuthConfig` field
+needed. The bypass uses a constant-time comparison.
 
 ## Config
 
